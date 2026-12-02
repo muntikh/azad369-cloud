@@ -574,12 +574,20 @@ def migrate_historical_users(data: dict) -> bool:
 
     return changed
 
+_USER_TRACK_CACHE = {}
+
 def track_user(user):
     """Ensure user is saved/updated in db['users'] so stats are always 100% live and complete."""
     if not user or getattr(user, "is_bot", False):
         return
-    uid_str = str(user.id)
+    uid = getattr(user, "id", None)
+    if not uid:
+        return
     now = int(time.time())
+    if uid in _USER_TRACK_CACHE and (now - _USER_TRACK_CACHE[uid]) < 300:
+        return
+    _USER_TRACK_CACHE[uid] = now
+    uid_str = str(uid)
     db = load_db()
     u = db["users"].get(uid_str)
     if not u:
@@ -610,11 +618,15 @@ def track_user(user):
         if changed:
             save_db(db)
 
+_CACHED_DB = None
 _LAST_VALID_DB = None
 
 def load_db() -> dict:
-    global _LAST_VALID_DB
+    global _CACHED_DB, _LAST_VALID_DB
     with DB_LOCK:
+        if _CACHED_DB is not None:
+            return _CACHED_DB
+
         if os.path.exists(STATE_FILE):
             try:
                 with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -631,23 +643,19 @@ def load_db() -> dict:
                     for u_obj in data["users"].values():
                         if isinstance(u_obj, dict):
                             u_obj.setdefault("purchases", [])
-                    if migrate_historical_users(data):
-                        try:
-                            tmp_f = f"{STATE_FILE}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-                            with open(tmp_f, "w", encoding="utf-8") as fw:
-                                json.dump(data, fw, ensure_ascii=False, indent=2)
-                            os.replace(tmp_f, STATE_FILE)
-                        except Exception:
-                            pass
-                    _LAST_VALID_DB = copy.deepcopy(data)
-                    return data
+                    migrate_historical_users(data)
+                    _CACHED_DB = data
+                    _LAST_VALID_DB = data
+                    return _CACHED_DB
             except Exception as e:
                 print(f"Error loading db: {e}")
                 if _LAST_VALID_DB:
-                    return copy.deepcopy(_LAST_VALID_DB)
+                    _CACHED_DB = _LAST_VALID_DB
+                    return _CACHED_DB
 
         if _LAST_VALID_DB:
-            return copy.deepcopy(_LAST_VALID_DB)
+            _CACHED_DB = _LAST_VALID_DB
+            return _CACHED_DB
 
         d = {
             "issued": {},
@@ -658,7 +666,8 @@ def load_db() -> dict:
             "trial_users": {},
             "plan_availability": {"1M": False, "2M": False, "3M": False, "1Y": True, "AN1M": False, "AN2M": False, "AN3M": False, "AN1Y": True}
         }
-        _LAST_VALID_DB = copy.deepcopy(d)
+        _CACHED_DB = d
+        _LAST_VALID_DB = d
         return d
 
 _GIT_SYNC_LOCK = threading.Lock()
@@ -699,13 +708,14 @@ def periodic_sync_worker():
             _do_git_sync()
 
 def save_db(db: dict, immediate_sync: bool = False):
-    global _LAST_VALID_DB
+    global _CACHED_DB, _LAST_VALID_DB
     with DB_LOCK:
+        _CACHED_DB = db
+        _LAST_VALID_DB = db
         try:
-            _LAST_VALID_DB = copy.deepcopy(db)
             tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
             with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(db, f, ensure_ascii=False, indent=2)
+                json.dump(db, f, ensure_ascii=False, separators=(',', ':'))
             os.replace(tmp_file, STATE_FILE)
         except Exception as e:
             print(f"Error saving db to file: {e}")
@@ -1180,7 +1190,7 @@ def get_hwid_bound_keys() -> set:
             import urllib.request
             import base64
             req = urllib.request.Request(
-                "https://api.github.com/repos/mahdi78013/azad369-cloud/contents/hwid_registry.json",
+                "https://api.github.com/repos/muntikh/azad369-bot/contents/hwid_registry.json",
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/vnd.github.v3+json",
@@ -2038,9 +2048,9 @@ class TronadoWebhookHandler(BaseHTTPRequestHandler):
             status_id = payload.get("OrderStatusID")
             is_paid = (
                 payload.get("IsPaid") is True
-                or status_id in (20, 30)
+                or status_id == 30
                 or str(payload.get("OrderStatusTitle", "")).lower() in ("paymentaccepted", "paid", "completed", "success")
-            )
+            ) and status_id != 20
 
             if is_paid and payment_id:
                 payment_id = str(payment_id).strip()
@@ -2079,7 +2089,12 @@ class TronadoWebhookHandler(BaseHTTPRequestHandler):
                         st = tronado_check_order_status(p_id)
                         if st:
                             s_id = st.get("OrderStatusID")
-                            if st.get("IsPaid") is True or s_id in (20, 30):
+                            is_paid = (
+                                st.get("IsPaid") is True
+                                or s_id == 30
+                                or str(st.get("OrderStatusTitle", "")).lower() in ("paymentaccepted", "paid", "completed", "success")
+                            ) and s_id != 20
+                            if is_paid:
                                 fulfill_tronado_order(p_id, st)
                 except Exception as e:
                     print(f"[Tronado Webhook GET] Error checking query param order: {e}")
@@ -2276,11 +2291,19 @@ def admin_plans_management_keyboard():
 # ---------------------------------------------------------------------------
 # Maintenance Mode (حالت تعمیر و ارتقا)
 # ---------------------------------------------------------------------------
+_MAINT_CACHE = None
+_MAINT_TS = 0
+
 def is_maintenance_mode() -> tuple[bool, str]:
     """
     Returns (is_active, maintenance_message).
-    Checks DB. Default is completely OFF (bot is active and open for all users).
+    Checks DB with 5s memory cache for ultra-fast callback and message handling.
     """
+    global _MAINT_CACHE, _MAINT_TS
+    now = int(time.time())
+    if _MAINT_CACHE is not None and (now - _MAINT_TS) < 5:
+        return _MAINT_CACHE
+
     default_msg = (
         "🛠 *ربات اینترنت آزاد³⁶۹ موقتاً در دست تعمیر و ارتقا می‌باشد.*\n\n"
         "کاربر گرامی؛ تیم فنی در حال ارتقا و بهینه‌سازی زیرساخت سرورهاست.\n\n"
@@ -2293,16 +2316,16 @@ def is_maintenance_mode() -> tuple[bool, str]:
         return False, ""
 
     if not m_info.get("enabled", False):
-        return False, ""
+        _MAINT_CACHE = (False, ""); _MAINT_TS = now; return False, ""
 
     until_ts = m_info.get("until_ts", 0)
     now = int(time.time())
     if until_ts > 0 and now >= until_ts:
         m_info["enabled"] = False
         save_db(db)
-        return False, ""
+        _MAINT_CACHE = (False, ""); _MAINT_TS = now; return False, ""
 
-    return True, m_info.get("message") or default_msg
+    res = (True, m_info.get("message") or default_msg); _MAINT_CACHE = res; _MAINT_TS = now; return res
 
 @bot.message_handler(func=lambda m: is_maintenance_mode()[0] and not is_admin(m.from_user.id), content_types=["text", "audio", "document", "photo", "sticker", "video", "video_note", "voice", "location", "contact"])
 def handle_maintenance_message(message):
@@ -2998,6 +3021,11 @@ def cmd_admin_fulfill(message):
 # ---------------------------------------------------------------------------
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
+    # Instantly dismiss Telegram button spinner (<20ms) so user gets immediate response
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
     track_user(call.from_user)
     data = call.data
     uid = call.from_user.id
