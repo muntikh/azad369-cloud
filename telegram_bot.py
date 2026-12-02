@@ -112,7 +112,7 @@ TRONADO_IPN_KEY = _load_bot_secret("TRONADO_IPN_KEY", "iQjTd0sa6rtmMOQXdiXWmjBbG
 TRONADO_USER_TAG = _load_bot_secret("TRONADO_USER_TAG", "MUNTIVPN")
 TRONADO_REQUEST_CODE = _load_bot_secret("TRONADO_REQUEST_CODE", "muntivpn")
 TRONADO_WALLET = _load_bot_secret("TRONADO_WALLET", "TQUaW5e18ER176Zi7datF9ttDBRYWGeiad")
-TRONADO_CALLBACK_URL = _load_bot_secret("TRONADO_CALLBACK_URL", "https://muntivpn.koyeb.app/tronado/callback")
+TRONADO_CALLBACK_URL = _load_bot_secret("TRONADO_CALLBACK_URL", "https://8j9goj4med6b.dop69.com:8443/tronado/callback")
 TRONADO_BASE_URL = "https://bot.tronado.cloud"
 TRONADO_ENABLED = bool(TRONADO_API_KEY and TRONADO_WALLET)
 
