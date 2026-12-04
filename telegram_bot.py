@@ -224,7 +224,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "licenses")
 STATE_FILE = os.path.join(BASE_DIR, "bot_licenses_state.json")
 
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="Markdown", num_threads=8)
+telebot.apihelper.SESSION_TIME_TO_LIVE = 60
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="Markdown", num_threads=16)
 
 # Global lock for thread-safe database mutations (Must be RLock to prevent self-deadlocks on nested calls)
 DB_LOCK = threading.RLock()
@@ -672,6 +673,23 @@ def load_db() -> dict:
 
 _GIT_SYNC_LOCK = threading.Lock()
 _DB_DIRTY = False
+_DISK_DIRTY = False
+
+def _flush_db_to_disk():
+    """Writes cached DB to disk atomically if dirty."""
+    global _DISK_DIRTY
+    with DB_LOCK:
+        if not _DISK_DIRTY or _CACHED_DB is None:
+            return
+        _DISK_DIRTY = False
+        try:
+            tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(_CACHED_DB, f, ensure_ascii=False, separators=(',', ':'))
+            os.replace(tmp_file, STATE_FILE)
+        except Exception as e:
+            _DISK_DIRTY = True
+            print(f"Error flushing db to disk: {e}")
 
 def trigger_git_sync(immediate: bool = False):
     """Triggers git auto-sync in a single background thread with collision prevention."""
@@ -687,6 +705,7 @@ def _do_git_sync():
     if not _GIT_SYNC_LOCK.acquire(blocking=False):
         return
     try:
+        _flush_db_to_disk()
         _DB_DIRTY = False
         subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=False)
         subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
@@ -701,25 +720,24 @@ def _do_git_sync():
         _GIT_SYNC_LOCK.release()
 
 def periodic_sync_worker():
-    """Syncs state to GitHub every 3 minutes if changes occurred."""
+    """Flushes dirty DB to disk every 5s and syncs state to GitHub every 3 minutes."""
+    ticks = 0
     while True:
-        time.sleep(180)
-        if _DB_DIRTY:
+        time.sleep(5)
+        ticks += 1
+        if _DISK_DIRTY:
+            _flush_db_to_disk()
+        if ticks % 36 == 0 and _DB_DIRTY:
             _do_git_sync()
 
 def save_db(db: dict, immediate_sync: bool = False):
-    global _CACHED_DB, _LAST_VALID_DB
+    global _CACHED_DB, _LAST_VALID_DB, _DISK_DIRTY
     with DB_LOCK:
         _CACHED_DB = db
         _LAST_VALID_DB = db
-        try:
-            tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(db, f, ensure_ascii=False, separators=(',', ':'))
-            os.replace(tmp_file, STATE_FILE)
-        except Exception as e:
-            print(f"Error saving db to file: {e}")
-            return
+        _DISK_DIRTY = True
+        if immediate_sync:
+            _flush_db_to_disk()
     trigger_git_sync(immediate=immediate_sync)
 
 # ---------------------------------------------------------------------------
@@ -1142,7 +1160,11 @@ def _do_run_broadcast(chat_id: int, msg_id: int, is_forward: bool, button_type: 
     safe_send_message(chat_id, final_report)
     save_db(db, immediate_sync=True)
 
+_DISK_KEYS_CACHE = {}
+
 def get_keys_from_disk(plan_code: str) -> list:
+    if plan_code in _DISK_KEYS_CACHE:
+        return _DISK_KEYS_CACHE[plan_code]
     info = PLANS_INFO.get(plan_code)
     if not info:
         return []
@@ -1157,9 +1179,12 @@ def get_keys_from_disk(plan_code: str) -> list:
         if os.path.exists(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
-                    return [line.strip() for line in f if line.strip() and not line.startswith("#")]
+                    keys = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+                    _DISK_KEYS_CACHE[plan_code] = keys
+                    return keys
             except Exception:
                 pass
+    _DISK_KEYS_CACHE[plan_code] = []
     return []
 
 _HWID_CACHE = {"keys": set(), "ts": 0}
@@ -1170,7 +1195,7 @@ def get_hwid_bound_keys() -> set:
     global _HWID_CACHE
     now = time.time()
     with _HWID_LOCK:
-        if now - _HWID_CACHE["ts"] < 60 and _HWID_CACHE["keys"]:
+        if now - _HWID_CACHE["ts"] < 300 and _HWID_CACHE["keys"]:
             return set(_HWID_CACHE["keys"])
 
     bound = set()
@@ -4815,6 +4840,7 @@ def shift_watchdog():
         if os.environ.get("GITHUB_ACTIONS") and elapsed >= MAX_RUN_SECONDS:
             print(f"[*] Reached shift limit ({int(elapsed)}s). Gracefully stopping polling to hand over to next runner...")
             try:
+                _flush_db_to_disk()
                 bot.stop_polling()
             except Exception:
                 pass
