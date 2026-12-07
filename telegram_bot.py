@@ -1626,6 +1626,64 @@ def tronado_check_order_status(payment_id: str) -> dict | None:
         print(f"[Tronado] Error checking status for {payment_id}: {e}")
         return None
 
+def _build_tronado_buyer_message(plan_code: str, key: str, info: dict, order: dict = None) -> str:
+    """Builds the Telegram license delivery message for a confirmed Tronado order."""
+    if plan_code == "VIP1Y":
+        k_win = (order or {}).get("key_win", "")
+        k_and = (order or {}).get("key_and", "")
+        if not (k_win and k_and) and key:
+            for part in str(key).splitlines():
+                if "ویندوز:" in part:
+                    k_win = part.split(":", 1)[1].strip()
+                elif "اندروید:" in part:
+                    k_and = part.split(":", 1)[1].strip()
+        return (
+            "⚡🎉 *پرداخت آنلاین شما با موفقیت تایید شد!*\n\n"
+            "👑 *پکیج اشتراک ۱ ساله VIP (ویندوز + اندروید)*\n"
+            "⏳ مدت اعتبار: *۳۶۵ روز کامل (هر دو سیستم‌عامل)*\n"
+            "💳 روش پرداخت: *درگاه آنلاین شتابی (ترونادو)*\n\n"
+            "💻 *کد لایسنس اختصاصی نرم‌افزار ویندوز (کامپیوتر):*\n"
+            f"`{k_win}`\n"
+            "_(برای کپی روی کد بالا ضربه بزنید)_\n\n"
+            "📱 *کد لایسنس اختصاصی اپلیکیشن اندروید (موبایل):*\n"
+            f"`{k_and}`\n"
+            "_(برای کپی روی کد بالا ضربه بزنید)_\n\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            "📌 *دستورالعمل فعال‌سازی:*\n"
+            "۱. *در کامپیوتر:* کد اول را داخل نرم‌افزار ویندوز در بخش «ثبت لایسنس» وارد و فعال نمایید.\n"
+            "۲. *در گوشی:* اپلیکیشن اندروید را باز کرده، روی کلید «اتصال» یا نشان لایسنس بالای صفحه زده و کد دوم را Paste و فعال نمایید.\n\n"
+            "همچنین هر دو لایسنس در بخش *«👤 حساب کاربری من»* ذخیره شدند.\n\n"
+            "با تشکر از اعتماد شما به *اینترنت آزاد³⁶⁹* 🌸"
+        )
+
+    is_android = info.get("platform") == "android" or str(plan_code).startswith("AN")
+    if is_android:
+        activation_guide = (
+            "📌 *نحوه فعال‌سازی در گوشی (اندروید):*\n"
+            "۱. اپلیکیشن اندروید را باز کنید.\n"
+            "۲. روی کلید *«اتصال»* یا نشان لایسنس بالای صفحه بزنید.\n"
+            "۳. کد بالا را در کادر Paste کرده و *فعال‌سازی* را لمس کنید.\n\n"
+            "همچنین این لایسنس در بخش *«👤 حساب کاربری من»* ذخیره شد.\n\n"
+            "با تشکر از اعتماد شما به *اینترنت آزاد³⁶⁹* 🌸"
+        )
+    else:
+        activation_guide = (
+            "📌 *نحوه فعال‌سازی در ویندوز:*\n"
+            "این کد را داخل نرم‌افزار ویندوز در بخش *«ثبت لایسنس»* وارد کرده و فعال نمایید.\n"
+            "همچنین این لایسنس در بخش *«👤 حساب کاربری من»* ذخیره شد.\n\n"
+            "با تشکر از اعتماد شما به *اینترنت آزاد³⁶⁹* 🌸"
+        )
+    return (
+        "⚡🎉 *پرداخت آنلاین شما با موفقیت تایید شد!*\n\n"
+        "کد لایسنس اختصاصی شما صادر گردید:\n"
+        f"`{key}`\n\n"
+        "_(برای کپی روی کد بالا ضربه بزنید)_\n\n"
+        f"🔹 پلن خریداری‌شده: *{escape_md(info['name'])}*\n"
+        f"⏳ مدت اعتبار: *{info['days']} روز*\n"
+        "💳 روش پرداخت: *درگاه آنلاین شتابی (ترونادو)*\n\n"
+        f"{activation_guide}"
+    )
+
 def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool, str]:
     """
     Atomically fulfills an order paid through Tronado:
@@ -1699,61 +1757,21 @@ def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool,
             }
         save_db(db, immediate_sync=True)
 
-    # Deliver license to buyer
-    is_android = info.get("platform") == "android" or str(plan_code).startswith("AN")
-    if is_android:
-        activation_guide = (
-            "📌 *نحوه فعال‌سازی در گوشی (اندروید):*\n"
-            "۱. اپلیکیشن اندروید را باز کنید.\n"
-            "۲. روی کلید *«اتصال»* یا نشان لایسنس بالای صفحه بزنید.\n"
-            "۳. کد بالا را در کادر Paste کرده و *فعال‌سازی* را لمس کنید.\n\n"
-            "همچنین این لایسنس در بخش *«👤 حساب کاربری من»* ذخیره شد.\n\n"
-            "با تشکر از اعتماد شما به *اینترنت آزاد³⁶⁹* 🌸"
-        )
-    else:
-        activation_guide = (
-            "📌 *نحوه فعال‌سازی در ویندوز:*\n"
-            "این کد را داخل نرم‌افزار ویندوز در بخش *«ثبت لایسنس»* وارد کرده و فعال نمایید.\n"
-            "همچنین این لایسنس در بخش *«👤 حساب کاربری من»* ذخیره شد.\n\n"
-            "با تشکر از اعتماد شما به *اینترنت آزاد³⁶⁹* 🌸"
-        )
-
     # Deliver license to buyer & alert admins in background thread to prevent gateway timeout
     def _deliver_notifications():
-        if plan_code == "VIP1Y":
-            k_win = order.get("key_win", "")
-            k_and = order.get("key_and", "")
-            buyer_msg = (
-                "⚡🎉 *پرداخت آنلاین شما با موفقیت تایید شد!*\n\n"
-                "👑 *پکیج اشتراک ۱ ساله VIP (ویندوز + اندروید)*\n"
-                "⏳ مدت اعتبار: *۳۶۵ روز کامل (هر دو سیستم‌عامل)*\n"
-                "💳 روش پرداخت: *درگاه آنلاین شتابی (ترونادو)*\n\n"
-                "💻 *کد لایسنس اختصاصی نرم‌افزار ویندوز (کامپیوتر):*\n"
-                f"`{k_win}`\n"
-                "_(برای کپی روی کد بالا ضربه بزنید)_\n\n"
-                "📱 *کد لایسنس اختصاصی اپلیکیشن اندروید (موبایل):*\n"
-                f"`{k_and}`\n"
-                "_(برای کپی روی کد بالا ضربه بزنید)_\n\n"
-                "━━━━━━━━━━━━━━━━━━━\n"
-                "📌 *دستورالعمل فعال‌سازی:*\n"
-                "۱. **در کامپیوتر:** کد اول را داخل نرم‌افزار ویندوز در بخش «ثبت لایسنس» وارد و فعال نمایید.\n"
-                "۲. **در گوشی:** اپلیکیشن اندروید را باز کرده، روی کلید «اتصال» یا نشان لایسنس بالای صفحه زده و کد دوم را Paste و فعال نمایید.\n\n"
-                "همچنین هر دو لایسنس در بخش *«👤 حساب کاربری من»* ذخیره شدند.\n\n"
-                "با تشکر از اعتماد شما به *اینترنت آزاد³⁶⁹* 🌸"
-            )
-        else:
-            buyer_msg = (
-                "⚡🎉 *پرداخت آنلاین شما با موفقیت تایید شد!*\n\n"
-                f"کد لایسنس اختصاصی شما صادر گردید:\n"
-                f"`{key}`\n\n"
-                "_(برای کپی روی کد بالا ضربه بزنید)_\n\n"
-                f"🔹 پلن خریداری‌شده: *{escape_md(info['name'])}*\n"
-                f"⏳ مدت اعتبار: *{info['days']} روز*\n"
-                "💳 روش پرداخت: *درگاه آنلاین شتابی (ترونادو)*\n\n"
-                f"{activation_guide}"
-            )
-        safe_send_message(buyer_id, buyer_msg)
+        buyer_msg = _build_tronado_buyer_message(plan_code, key, info, order=order)
+        sent_res = None
+        for attempt in range(3):
+            sent_res = safe_send_message(buyer_id, buyer_msg)
+            if sent_res is not None:
+                break
+            time.sleep(2)
 
+        delivery_status_line = (
+            "💰 وضعیت: پرداخت قطعی و لایسنس خودکار تحویل شد ✓"
+            if sent_res is not None
+            else "⚠️ وضعیت: پرداخت قطعی شد و لایسنس صادر گردید، اما ارسال پیام به خریدار ناموفق بود (کاربر با «حساب کاربری من» یا دکمه استعلام می‌تواند دریافت کند)"
+        )
         tx_hash = ipn_data.get("Hash", "—") if ipn_data else "—"
         admin_alert = (
             "⚡ *خرید موفق از درگاه آنلاین ترونادو:*\n\n"
@@ -1762,7 +1780,7 @@ def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool,
             f"🔑 لایسنس صادرشده:\n`{key}`\n"
             f"🆔 شناسه سفارش: `{payment_id}`\n"
             f"🔗 شناسه تراکنش/TXID: `{tx_hash}`\n"
-            "💰 وضعیت: پرداخت قطعی و لایسنس خودکار تحویل شد ✓"
+            f"{delivery_status_line}"
         )
         for aid in ADMIN_IDS:
             safe_send_message(aid, admin_alert)
@@ -1938,29 +1956,32 @@ def check_user_tronado_authenticity(uid: int, plan_code: str = None, caption_tex
 
 def tronado_poller_worker():
     """
-    Background worker that runs every 25 seconds.
-    Finds pending Tronado orders (<24 hours old), checks status via Tronado API,
-    and automatically fulfills and delivers licenses upon confirmation (status 20 or 30).
+    Background worker that checks recent pending Tronado orders every 10s (newest first)
+    and older <24h orders every 60s, automatically fulfilling confirmed orders (status 30).
     """
     print("[Tronado Poller] Started background polling worker.")
+    tick = 0
     while True:
         try:
-            time.sleep(25)
+            time.sleep(10)
+            tick += 1
             if not TRONADO_ENABLED:
                 continue
 
             db = load_db()
             orders = db.get("orders", {})
             now_ts = int(time.time())
-            pending_ids = []
+            pending_pairs = []
 
-            for oid, od in orders.items():
+            for oid, od in list(orders.items()):
                 if isinstance(od, dict) and od.get("status") == "pending_tronado":
                     created = od.get("created_at", 0)
-                    if now_ts - created < 86400:
-                        pending_ids.append(oid)
+                    age = now_ts - created
+                    if age < 86400:
+                        # Fresh (<2h) checked every 10s; older (2h-24h) every 60s
+                        if age < 7200 or (tick % 6 == 0):
+                            pending_pairs.append((created, oid))
                     else:
-                        # Order older than 24 hours without payment: mark cancelled
                         with DB_LOCK:
                             db_fresh = load_db()
                             cur_o = db_fresh.get("orders", {}).get(oid)
@@ -1969,7 +1990,8 @@ def tronado_poller_worker():
                                 cur_o["cancelled_at"] = now_ts
                                 save_db(db_fresh)
 
-            for pid in pending_ids:
+            pending_pairs.sort(key=lambda x: x[0], reverse=True)
+            for _, pid in pending_pairs:
                 try:
                     st = tronado_check_order_status(pid)
                     if not st:
@@ -1980,7 +2002,7 @@ def tronado_poller_worker():
                         st.get("IsPaid") is True
                         or status_id == 30
                         or str(st.get("OrderStatusTitle", "")).lower() in ("paymentaccepted", "paid", "completed", "success")
-                    )
+                    ) and status_id != 20
 
                     if is_paid:
                         print(f"[Tronado Poller] Order {pid} confirmed paid (status={status_id})! Auto-fulfilling...")
@@ -3046,14 +3068,15 @@ def cmd_admin_fulfill(message):
 # ---------------------------------------------------------------------------
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
-    # Instantly dismiss Telegram button spinner (<20ms) so user gets immediate response
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
     track_user(call.from_user)
-    data = call.data
+    data = call.data or ""
     uid = call.from_user.id
+    # Dismiss spinner immediately for navigation buttons; payment/check buttons answer with status alerts
+    if not data.startswith(("trnd_chk_", "buy_", "paid_")):
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
 
     in_maint, maint_msg = is_maintenance_mode()
     if in_maint:
@@ -3379,7 +3402,6 @@ def handle_callbacks(call):
     # دکمه استعلام و دریافت آنی لایسنس
     elif data.startswith("trnd_chk_"):
         payment_id = data.replace("trnd_chk_", "")
-        safe_answer_callback(call.id, "⏳ در حال استعلام وضعیت سفارش از درگاه...")
         db = load_db()
         order = db.get("orders", {}).get(payment_id)
         if not order:
@@ -3387,7 +3409,20 @@ def handle_callbacks(call):
             return
 
         if order.get("status") == "approved":
-            safe_answer_callback(call.id, "✅ این سفارش قبلاً تایید و لایسنس تحویل شده است!", show_alert=True)
+            p_code = order.get("plan_code", "1Y")
+            p_info = PLANS_INFO.get(p_code, {"name": p_code, "days": 365})
+            buyer_msg = _build_tronado_buyer_message(p_code, order.get("key", ""), p_info, order=order)
+            safe_send_message(call.message.chat.id, buyer_msg)
+            try:
+                bot.edit_message_text(
+                    "✅ *پرداخت آنلاین شما تایید شده و لایسنس مجدداً ارسال گردید.*",
+                    call.message.chat.id,
+                    call.message.message_id,
+                    parse_mode="Markdown"
+                )
+            except Exception:
+                pass
+            safe_answer_callback(call.id, "✅ لایسنس شما مجدداً ارسال شد!", show_alert=True)
             return
 
         st = tronado_check_order_status(payment_id)
@@ -3396,7 +3431,7 @@ def handle_callbacks(call):
             st.get("IsPaid") is True
             or status_id == 30
             or str(st.get("OrderStatusTitle", "")).lower() in ("paymentaccepted", "paid", "completed", "success")
-        ) if isinstance(st, dict) else False
+        ) and status_id != 20 if isinstance(st, dict) else False
 
         if is_paid:
             ok, msg = fulfill_tronado_order(payment_id, st)
