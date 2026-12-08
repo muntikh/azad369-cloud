@@ -638,6 +638,7 @@ def load_db() -> dict:
                     data.setdefault("user_states", {})
                     data.setdefault("admin_states", {})
                     data.setdefault("trial_users", {})
+                    data.setdefault("discount_codes", {})
                     pa = data.setdefault("plan_availability", {})
                     for p in ("1M", "2M", "3M", "1Y", "AN1M", "AN2M", "AN3M", "AN1Y", "VIP1Y"):
                         pa.setdefault(p, False)
@@ -665,6 +666,7 @@ def load_db() -> dict:
             "user_states": {},
             "admin_states": {},
             "trial_users": {},
+            "discount_codes": {},
             "plan_availability": {"1M": False, "2M": False, "3M": False, "1Y": True, "AN1M": False, "AN2M": False, "AN3M": False, "AN1Y": True}
         }
         _CACHED_DB = d
@@ -1496,6 +1498,153 @@ def get_inventory_stats() -> dict:
     return stats
 
 # ---------------------------------------------------------------------------
+# Discount Code Subsystem (کدهای تخفیف)
+# ---------------------------------------------------------------------------
+def _fmt_toman(amount: int) -> str:
+    return f"{int(amount):,} تومان"
+
+def validate_discount_code(db: dict, code_raw: str, user_id: int) -> tuple[bool, str, dict | None]:
+    """Validates a discount code for a user against active/expiry/max_usage/per-user rules."""
+    code = re.sub(r"\s+", "", str(code_raw or "")).upper()
+    if not code:
+        return False, "لطفاً یک کد تخفیف معتبر وارد نمایید.", None
+    codes = db.get("discount_codes", {})
+    d = codes.get(code)
+    if not isinstance(d, dict):
+        return False, "❌ کد تخفیف واردشده یافت نشد یا نامعتبر است.", None
+    if not d.get("is_active", True):
+        return False, "❌ این کد تخفیف هم‌اکنون غیرفعال است.", None
+    expire_at = int(d.get("expire_at") or 0)
+    if expire_at > 0 and int(time.time()) > expire_at:
+        return False, "❌ مهلت اعتبار این کد تخفیف به پایان رسیده است.", None
+    max_u = int(d.get("max_usage") or 0)
+    used_u = int(d.get("used_count") or 0)
+    if max_u > 0 and used_u >= max_u:
+        return False, "❌ ظرفیت استفاده از این کد تخفیف تکمیل شده است.", None
+    used_by = {str(x) for x in d.get("used_by", [])}
+    if str(user_id) in used_by:
+        return False, "⚠️ شما قبلاً از این کد تخفیف استفاده کرده‌اید.", None
+    return True, "کد تخفیف معتبر است.", d
+
+def compute_discounted_price(orig_toman: int, discount_obj: dict | None) -> tuple[int, int]:
+    """Returns (final_toman, percent_applied)."""
+    if not discount_obj:
+        return int(orig_toman), 0
+    pct = max(0, min(100, int(discount_obj.get("percent") or 0)))
+    if pct == 0:
+        return int(orig_toman), 0
+    if pct >= 100:
+        return 0, 100
+    final_val = max(1000, int(orig_toman * (100 - pct) / 100))
+    return final_val, pct
+
+def consume_discount_code(db: dict, code_raw: str, user_id: int):
+    """Records confirmed discount usage atomically inside DB."""
+    code = str(code_raw or "").strip().upper()
+    if not code:
+        return
+    d = db.get("discount_codes", {}).get(code)
+    if not isinstance(d, dict):
+        return
+    d["used_count"] = int(d.get("used_count") or 0) + 1
+    used_by = d.setdefault("used_by", [])
+    if int(user_id) not in used_by:
+        used_by.append(int(user_id))
+
+def _render_checkout_preview(plan_code: str, uid: int) -> tuple[str, types.InlineKeyboardMarkup]:
+    """Renders pre-payment summary card with optional applied discount code."""
+    info = PLANS_INFO[plan_code]
+    orig_toman = int(info.get("price_toman", 399000))
+    db = load_db()
+    u_state = get_user_state(uid)
+    applied_code = u_state.get("discount_code") if u_state.get("discount_plan") in (None, plan_code) else None
+    disc_obj = None
+    if applied_code:
+        ok, _, d_candidate = validate_discount_code(db, applied_code, uid)
+        if ok and d_candidate:
+            disc_obj = d_candidate
+        else:
+            applied_code = None
+
+    final_toman, pct = compute_discounted_price(orig_toman, disc_obj)
+    if disc_obj and pct > 0:
+        saved_toman = orig_toman - final_toman
+        price_block = (
+            f"💵 مبلغ اصلی: ~{_fmt_toman(orig_toman)}~\n"
+            f"🎁 کد تخفیف فعال: `{escape_md(disc_obj['code'])}` (*{pct}٪ تخفیف* · {_fmt_toman(saved_toman)} کسر شد)\n"
+            f"💰 *مبلغ نهایی قابل پرداخت:* *{'رایگان (۰ تومان)' if final_toman == 0 else _fmt_toman(final_toman)}*"
+        )
+    else:
+        price_block = f"💰 مبلغ قابل پرداخت: *{info['price']}*"
+
+    text = (
+        f"🛒 *پیش‌فاکتور اشتراک {escape_md(info['name'])}:*\n\n"
+        f"🔹 پلن انتخابی: *{escape_md(info['name'])}*\n"
+        f"⏳ مدت اعتبار: *{info['days']} روز*\n"
+        f"{price_block}\n\n"
+        f"در صورت داشتن کد تخفیف، ابتدا آن را ثبت کنید و سپس روی پرداخت بزنید: 👇"
+    )
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    if final_toman == 0 and disc_obj:
+        markup.add(types.InlineKeyboardButton("🎉 دریافت رایگان اشتراک (تخفیف ۱۰۰٪)", callback_data=f"pay_online_{plan_code}"))
+    elif TRONADO_ENABLED:
+        markup.add(types.InlineKeyboardButton("⚡ تایید و ورود به درگاه آنلاین (شتاب)", callback_data=f"pay_online_{plan_code}"))
+
+    if disc_obj:
+        markup.add(types.InlineKeyboardButton(f"❌ حذف کد تخفیف ({disc_obj['code']})", callback_data=f"rem_disc_{plan_code}"))
+    else:
+        markup.add(types.InlineKeyboardButton("🎁 ثبت کد تخفیف", callback_data=f"ask_disc_{plan_code}"))
+
+    if CARD_TO_CARD_ENABLED:
+        markup.add(types.InlineKeyboardButton("💳 پرداخت کارت‌به‌کارت بانکی", callback_data=f"pay_card_{plan_code}"))
+
+    back_cb = "show_plans_android" if info.get("platform") == "android" else ("show_plans_windows" if info.get("platform") == "windows" else "show_plans")
+    markup.add(types.InlineKeyboardButton("🔙 بازگشت به لیست پلن‌ها", callback_data=back_cb))
+    return text, markup
+
+def _render_admin_discounts_menu(db: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    """Builds Admin Discount Codes dashboard text and inline keyboard."""
+    codes = db.get("discount_codes", {})
+    now_ts = int(time.time())
+    lines = ["🎟️ *مدیریت کدهای تخفیف*\n"]
+    if not codes:
+        lines.append("ℹ️ هنوز هیچ کد تخفیفی ساخته نشده است.")
+    else:
+        for code, d in list(codes.items())[:15]:
+            if not isinstance(d, dict):
+                continue
+            pct = int(d.get("percent") or 0)
+            used_u = int(d.get("used_count") or 0)
+            max_u = int(d.get("max_usage") or 0)
+            cap_str = f"{used_u}/{max_u}" if max_u > 0 else f"{used_u}/∞"
+            exp = int(d.get("expire_at") or 0)
+            if exp > 0 and now_ts > exp:
+                st_badge = "⌛ منقضی"
+            elif d.get("is_active", True):
+                st_badge = "🟢 فعال"
+            else:
+                st_badge = "🔴 غیرفعال"
+            exp_note = ""
+            if exp > now_ts:
+                hrs = max(1, (exp - now_ts) // 3600)
+                exp_note = f" | ⏳ {hrs} ساعت مانده"
+            lines.append(f"• `{code}` — *{pct}٪* | مصرف: *{cap_str}* | {st_badge}{exp_note}")
+
+    lines.append("\nبرای ساخت کد جدید یا تغییر وضعیت کدهای موجود از دکمه‌های زیر استفاده کنید:")
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(types.InlineKeyboardButton("➕ ساخت کد تخفیف جدید", callback_data="adm_disc_add"))
+    for code, d in list(codes.items())[:10]:
+        if not isinstance(d, dict):
+            continue
+        icon = "🟢" if d.get("is_active", True) else "🔴"
+        markup.add(
+            types.InlineKeyboardButton(f"{icon} {code} ({d.get('percent', 0)}٪)", callback_data=f"adm_disc_tog_{code}"),
+            types.InlineKeyboardButton(f"🗑 حذف {code}", callback_data=f"adm_disc_del_{code}")
+        )
+    markup.add(types.InlineKeyboardButton("🔙 بازگشت به پنل مدیریت", callback_data="adm_back_panel"))
+    return "\n".join(lines), markup
+
+# ---------------------------------------------------------------------------
 # Tronado Telegram Payment Gateway Engine (Triple-Delivery Fail-Safe)
 # ---------------------------------------------------------------------------
 def tronado_convert_toman_to_tron(toman_amount: int) -> float | None:
@@ -1533,7 +1682,7 @@ def tronado_convert_toman_to_tron(toman_amount: int) -> float | None:
         print(f"[Tronado] Error getting Tron price: {e}")
     return None
 
-def tronado_create_order(plan_code: str, user_id: int, user_obj=None) -> dict | None:
+def tronado_create_order(plan_code: str, user_id: int, user_obj=None, override_toman: int = None, discount_code: str = "", discount_percent: int = 0) -> dict | None:
     """
     Creates a new payment order via Tronado API v5.
     Returns dict with payment_id, token, full_payment_url, miniapp_url, etc.
@@ -1541,7 +1690,8 @@ def tronado_create_order(plan_code: str, user_id: int, user_obj=None) -> dict | 
     info = PLANS_INFO.get(plan_code)
     if not info:
         return None
-    price_toman = info.get("price_toman", 399000)
+    orig_toman = int(info.get("price_toman", 399000))
+    price_toman = int(override_toman) if override_toman is not None else orig_toman
     tron_amount = tronado_convert_toman_to_tron(price_toman)
     if not tron_amount:
         tron_amount = round(price_toman / 90000.0, 4)
@@ -1588,8 +1738,11 @@ def tronado_create_order(plan_code: str, user_id: int, user_obj=None) -> dict | 
                 "first_name": first_name,
                 "username": username,
                 "plan_code": plan_code,
-                "price": info["price"],
+                "price": _fmt_toman(price_toman) if discount_percent else info["price"],
                 "price_toman": price_toman,
+                "original_price_toman": orig_toman,
+                "discount_code": discount_code,
+                "discount_percent": discount_percent,
                 "tron_amount": float(tron_amount),
                 "full_payment_url": full_url,
                 "miniapp_url": miniapp_url,
@@ -1748,6 +1901,8 @@ def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool,
         order["approved_at"] = int(time.time())
         order["approved_by"] = "TRONADO_AUTOMATED"
         order["key"] = key
+        if order.get("discount_code"):
+            consume_discount_code(db, order["discount_code"], buyer_id)
         if ipn_data:
             order["tronado_ipn"] = {
                 "hash": ipn_data.get("Hash"),
@@ -1778,6 +1933,7 @@ def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool,
             f"👤 خریدار: `{buyer_id}` (@{escape_md(order.get('username', 'ندارد'))})\n"
             f"📦 پلن: *{escape_md(info['name'])}*\n"
             f"🔑 لایسنس صادرشده:\n`{key}`\n"
+            (f"🎁 کد تخفیف: `{order.get('discount_code')}` ({order.get('discount_percent')}٪)\n" if order.get("discount_code") else "") +
             f"🆔 شناسه سفارش: `{payment_id}`\n"
             f"🔗 شناسه تراکنش/TXID: `{tx_hash}`\n"
             f"{delivery_status_line}"
@@ -2301,6 +2457,7 @@ def admin_dashboard_keyboard():
     b_bc = types.InlineKeyboardButton("📢 فوروارد و پیام همگانی", callback_data="adm_broadcast")
     b_direct_msg = types.InlineKeyboardButton("✉️ ارسال مستقیم پیام به کاربر", callback_data="adm_send_direct_msg")
     b_cards = types.InlineKeyboardButton("💳 مدیریت و چرخش کارت‌ها", callback_data="adm_cards")
+    b_discounts = types.InlineKeyboardButton("🎟️ مدیریت کدهای تخفیف", callback_data="adm_discounts")
 
     in_maint, _ = is_maintenance_mode()
     maint_label = "🔴 حالت تعمیر: فعال (ربات بسته است)" if in_maint else "🟢 حالت تعمیر: غیرفعال (ربات باز است)"
@@ -2319,7 +2476,7 @@ def admin_dashboard_keyboard():
     markup.add(b_stat, b_pend)
     markup.add(b_live, b_bc)
     markup.add(b_direct_msg)
-    markup.add(b_cards)
+    markup.add(b_discounts, b_cards)
     markup.add(b_maint)
     return markup
 
@@ -3072,7 +3229,7 @@ def handle_callbacks(call):
     data = call.data or ""
     uid = call.from_user.id
     # Dismiss spinner immediately for navigation buttons; payment/check buttons answer with status alerts
-    if not data.startswith(("trnd_chk_", "buy_", "paid_")):
+    if not data.startswith(("trnd_chk_", "buy_", "paid_", "pay_online_", "ask_disc_", "rem_disc_", "adm_")):
         try:
             bot.answer_callback_query(call.id)
         except Exception:
@@ -3214,40 +3371,16 @@ def handle_callbacks(call):
                 safe_send_message(call.message.chat.id, sold_out_text, reply_markup=markup)
             return
 
-        if TRONADO_ENABLED:
-            if not CARD_TO_CARD_ENABLED:
-                safe_answer_callback(call.id, "⚡ در حال ایجاد فاکتور درگاه آنلاین...")
-                order = tronado_create_order(plan_code, uid, call.from_user)
-                if not order:
-                    safe_send_message(call.message.chat.id, "⚠️ اتصال به درگاه آنلاین موقتاً با وقفه مواجه شد. لطفاً چند لحظه بعد مجدداً تلاش فرمایید.")
-                    return
-                db = load_db()
-                db.setdefault("orders", {})
-                db["orders"][order["order_id"]] = order
-                save_db(db)
+        if TRONADO_ENABLED and not CARD_TO_CARD_ENABLED:
+            safe_answer_callback(call.id)
+            prev_text, prev_kb = _render_checkout_preview(plan_code, uid)
+            try:
+                bot.edit_message_text(prev_text, call.message.chat.id, call.message.message_id, reply_markup=prev_kb, parse_mode="Markdown")
+            except Exception:
+                safe_send_message(call.message.chat.id, prev_text, reply_markup=prev_kb)
+            return
 
-                pay_text = (
-                    f"⚡ *فاکتور پرداخت آنلاین (درگاه امن تلگرامی):*\n\n"
-                    f"🔹 اشتراک انتخابی: *{escape_md(info['name'])}*\n"
-                    f"💰 مبلغ فاکتور: *{info['price']}*\n"
-                    f"🆔 شناسه سفارش: `{order['order_id']}`\n\n"
-                    f"📌 *دستورالعمل پرداخت:*\n"
-                    f"۱. روی دکمه‌ی *«🚀 ورود به درگاه و پرداخت آنلاین»* زیر کلیک کنید.\n"
-                    f"۲. در مینی‌اپ پرداخت ترونادو با هر کارت عضو شتاب پرداخت را انجام دهید.\n"
-                    f"۳. به محض تایید پرداخت، لایسنس شما **به‌صورت ۱۰۰٪ خودکار و آنی** در همین صفحه ارسال خواهد شد.\n\n"
-                    f"_(همچنین بلافاصله پس از پرداخت می‌توانید روی دکمه «🔄 استعلام و دریافت آنی لایسنس» بزنید)_"
-                )
-                markup = types.InlineKeyboardMarkup(row_width=1)
-                markup.add(
-                    types.InlineKeyboardButton("🚀 ورود به درگاه و پرداخت آنلاین (شتاب)", url=order["miniapp_url"]),
-                    types.InlineKeyboardButton("🔄 استعلام و دریافت آنی لایسنس", callback_data=f"trnd_chk_{order['order_id']}"),
-                    types.InlineKeyboardButton("🔙 بازگشت به لیست پلن‌ها", callback_data="show_plans")
-                )
-                try:
-                    bot.edit_message_text(pay_text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-                except Exception:
-                    safe_send_message(call.message.chat.id, pay_text, reply_markup=markup)
-                return
+        if TRONADO_ENABLED:
 
             select_text = (
                 f"🛒 *انتخاب نحوه پرداخت اشتراک {escape_md(info['name'])}:*\n\n"
@@ -3262,6 +3395,7 @@ def handle_callbacks(call):
             markup = types.InlineKeyboardMarkup(row_width=1)
             markup.add(
                 types.InlineKeyboardButton("⚡ پرداخت آنلاین شتابی (تحویل خودکار)", callback_data=f"pay_online_{plan_code}"),
+                types.InlineKeyboardButton("🎁 ثبت کد تخفیف", callback_data=f"ask_disc_{plan_code}"),
                 types.InlineKeyboardButton("💳 کارت‌به‌کارت بانکی (ارسال فیش)", callback_data=f"pay_card_{plan_code}"),
                 types.InlineKeyboardButton("🔙 بازگشت به منوی پلن‌ها", callback_data="show_plans")
             )
@@ -3307,10 +3441,44 @@ def handle_callbacks(call):
             safe_send_message(call.message.chat.id, invoice_text, reply_markup=markup)
         bot.answer_callback_query(call.id)
 
+    # دکمه ثبت یا حذف کد تخفیف در پیش‌فاکتور
+    elif data.startswith("ask_disc_"):
+        plan_code = data.replace("ask_disc_", "")
+        if plan_code not in PLANS_INFO:
+            safe_answer_callback(call.id)
+            return
+        safe_answer_callback(call.id)
+        set_user_state(uid, {
+            "state": "entering_discount",
+            "discount_plan": plan_code,
+            "time": int(time.time())
+        })
+        cancel_kb = types.InlineKeyboardMarkup()
+        cancel_kb.add(types.InlineKeyboardButton("❌ انصراف و بازگشت به فاکتور", callback_data=f"buy_{plan_code}"))
+        safe_send_message(
+            call.message.chat.id,
+            "🎁 *ثبت کد تخفیف*\n\nلطفاً کد تخفیف خود را تایپ و ارسال فرمایید:",
+            reply_markup=cancel_kb
+        )
+        return
+
+    elif data.startswith("rem_disc_"):
+        plan_code = data.replace("rem_disc_", "")
+        clear_user_state(uid)
+        safe_answer_callback(call.id, "کد تخفیف حذف شد.")
+        if plan_code in PLANS_INFO:
+            prev_text, prev_kb = _render_checkout_preview(plan_code, uid)
+            try:
+                bot.edit_message_text(prev_text, call.message.chat.id, call.message.message_id, reply_markup=prev_kb, parse_mode="Markdown")
+            except Exception:
+                safe_send_message(call.message.chat.id, prev_text, reply_markup=prev_kb)
+        return
+
     # انتخاب پرداخت آنلاین شتابی (درگاه ترونادو)
     elif data.startswith("pay_online_"):
         plan_code = data.replace("pay_online_", "")
         if plan_code not in PLANS_INFO:
+            safe_answer_callback(call.id)
             return
         info = PLANS_INFO[plan_code]
 
@@ -3318,21 +3486,88 @@ def handle_callbacks(call):
             safe_answer_callback(call.id, "⚠️ این پلن تکمیل ظرفیت است!", show_alert=True)
             return
 
+        db = load_db()
+        orig_toman = int(info.get("price_toman", 399000))
+        u_state = get_user_state(uid)
+        d_code = ""
+        d_pct = 0
+        final_toman = orig_toman
+        if u_state.get("discount_code") and u_state.get("discount_plan") in (None, plan_code):
+            ok_d, _, d_obj = validate_discount_code(db, u_state["discount_code"], uid)
+            if ok_d and d_obj:
+                d_code = d_obj["code"]
+                final_toman, d_pct = compute_discounted_price(orig_toman, d_obj)
+
+        # Free 100% promo fulfillment without calling Tronado
+        if d_code and d_pct >= 100 and final_toman == 0:
+            with DB_LOCK:
+                db_f = load_db()
+                ok_f, msg_f, d_obj_f = validate_discount_code(db_f, d_code, uid)
+                if not ok_f or not d_obj_f:
+                    safe_answer_callback(call.id, msg_f, show_alert=True)
+                    return
+                if plan_code == "VIP1Y":
+                    res_vip = issue_keys_for_vip_plan(db_f, uid)
+                    if not res_vip:
+                        safe_answer_callback(call.id, "خطا در صدور لایسنس!", show_alert=True)
+                        return
+                    key_win, key_and = res_vip
+                    key = f"ویندوز: {key_win}\nاندروید: {key_and}"
+                else:
+                    key = issue_key_for_plan_atomic(db_f, plan_code, uid)
+                    if not key:
+                        safe_answer_callback(call.id, "خطا در صدور لایسنس!", show_alert=True)
+                        return
+                consume_discount_code(db_f, d_code, uid)
+                oid = f"PROMO-{plan_code}-{uid}-{int(time.time())}-{secrets.token_hex(2)}"
+                db_f.setdefault("orders", {})[oid] = {
+                    "order_id": oid,
+                    "user_id": uid,
+                    "first_name": call.from_user.first_name or "کاربر",
+                    "username": call.from_user.username or "ندارد",
+                    "plan_code": plan_code,
+                    "price": "رایگان (تخفیف ۱۰۰٪)",
+                    "price_toman": 0,
+                    "original_price_toman": orig_toman,
+                    "discount_code": d_code,
+                    "discount_percent": d_pct,
+                    "status": "approved",
+                    "approved_at": int(time.time()),
+                    "approved_by": "PROMO_100",
+                    "key": key,
+                    "created_at": int(time.time())
+                }
+                if plan_code == "VIP1Y":
+                    db_f["orders"][oid]["key_win"] = key_win
+                    db_f["orders"][oid]["key_and"] = key_and
+                save_db(db_f, immediate_sync=True)
+
+            clear_user_state(uid)
+            safe_answer_callback(call.id, "🎉 کد تخفیف ۱۰۰٪ تایید و لایسنس صادر شد!", show_alert=True)
+            buyer_msg = _build_tronado_buyer_message(plan_code, key, info, order=db_f["orders"][oid])
+            safe_send_message(call.message.chat.id, buyer_msg)
+            for aid in ADMIN_IDS:
+                safe_send_message(aid, f"🎁 *صدور رایگان با کد تخفیف ۱۰۰٪:*\n👤 `{uid}`\n🔑 کد: `{d_code}`\n📦 {escape_md(info['name'])}\n`{key}`")
+            return
+
         safe_answer_callback(call.id, "⚡ در حال ایجاد فاکتور درگاه آنلاین...")
-        order = tronado_create_order(plan_code, uid, call.from_user)
+        order = tronado_create_order(plan_code, uid, call.from_user, override_toman=final_toman, discount_code=d_code, discount_percent=d_pct)
         if not order:
             safe_send_message(call.message.chat.id, "⚠️ اتصال به درگاه آنلاین موقتاً با وقفه مواجه شد. لطفاً چند لحظه بعد مجدداً تلاش فرمایید.")
             return
 
+        clear_user_state(uid)
         db = load_db()
         db.setdefault("orders", {})
         db["orders"][order["order_id"]] = order
         save_db(db)
 
+        disc_line = f"🎁 تخفیف اعمال‌شده: *{d_pct}٪* (`{escape_md(d_code)}`)\n" if d_code and d_pct > 0 else ""
         pay_text = (
             f"⚡ *فاکتور پرداخت آنلاین (درگاه امن تلگرامی):*\n\n"
             f"🔹 اشتراک انتخابی: *{escape_md(info['name'])}*\n"
-            f"💰 مبلغ فاکتور: *{info['price']}*\n"
+            f"{disc_line}"
+            f"💰 مبلغ فاکتور: *{order['price']}*\n"
             f"🆔 شناسه سفارش: `{order['order_id']}`\n\n"
             f"📌 *دستورالعمل پرداخت:*\n"
             f"۱. روی دکمه‌ی *«🚀 ورود به درگاه و پرداخت آنلاین»* زیر کلیک کنید.\n"
@@ -4183,6 +4418,61 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id)
             _start_broadcast_prompt(call.message.chat.id)
             return
+        elif action == "discounts":
+            db = load_db()
+            d_txt, d_kb = _render_admin_discounts_menu(db)
+            try:
+                bot.edit_message_text(d_txt, call.message.chat.id, call.message.message_id, reply_markup=d_kb, parse_mode="Markdown")
+            except Exception:
+                safe_send_message(call.message.chat.id, d_txt, reply_markup=d_kb)
+            bot.answer_callback_query(call.id)
+            return
+        elif action == "disc_add":
+            set_admin_state({"state": "waiting_new_discount", "time": int(time.time())}, admin_id=uid)
+            cancel_kb = types.InlineKeyboardMarkup()
+            cancel_kb.add(types.InlineKeyboardButton("❌ انصراف", callback_data="adm_discounts"))
+            safe_send_message(
+                call.message.chat.id,
+                "➕ *ساخت کد تخفیف جدید*\n\n"
+                "لطفاً مشخصات کد را در یک خط ارسال کنید:\n"
+                "`کد  درصد  [حداکثر_تعداد]  [ساعت_اعتبار]`\n\n"
+                "📌 *مثال‌ها:*\n"
+                "• `OFF20 20` ⟵ کد OFF20 با ۲۰٪ تخفیف نامحدود\n"
+                "• `YALD30 30 50` ⟵ ۳۰٪ تخفیف برای ۵۰ نفر\n"
+                "• `VIP50 50 10 24` ⟵ ۵۰٪ تخفیف، ۱۰ نفر، ۲۴ ساعت اعتبار",
+                reply_markup=cancel_kb
+            )
+            bot.answer_callback_query(call.id)
+            return
+        elif action.startswith("disc_tog_"):
+            code = action.replace("disc_tog_", "").strip().upper()
+            db = load_db()
+            d = db.get("discount_codes", {}).get(code)
+            if not isinstance(d, dict):
+                bot.answer_callback_query(call.id, "کد یافت نشد!", show_alert=True)
+                return
+            d["is_active"] = not bool(d.get("is_active", True))
+            save_db(db, immediate_sync=True)
+            d_txt, d_kb = _render_admin_discounts_menu(db)
+            try:
+                bot.edit_message_text(d_txt, call.message.chat.id, call.message.message_id, reply_markup=d_kb, parse_mode="Markdown")
+            except Exception:
+                safe_send_message(call.message.chat.id, d_txt, reply_markup=d_kb)
+            bot.answer_callback_query(call.id, "وضعیت کد تغییر یافت ✓")
+            return
+        elif action.startswith("disc_del_"):
+            code = action.replace("disc_del_", "").strip().upper()
+            db = load_db()
+            if code in db.get("discount_codes", {}):
+                db["discount_codes"].pop(code, None)
+                save_db(db, immediate_sync=True)
+            d_txt, d_kb = _render_admin_discounts_menu(db)
+            try:
+                bot.edit_message_text(d_txt, call.message.chat.id, call.message.message_id, reply_markup=d_kb, parse_mode="Markdown")
+            except Exception:
+                safe_send_message(call.message.chat.id, d_txt, reply_markup=d_kb)
+            bot.answer_callback_query(call.id, f"کد {code} حذف شد.")
+            return
         elif action == "back_panel":
             stats = get_inventory_stats()
             db = load_db()
@@ -4707,6 +4997,87 @@ def handle_general_text(message):
                 target_uid = int(match.group(1))
                 deliver_admin_message_to_user(uid, target_uid, text, message)
                 return
+
+    # ۱.۵ اگر ادمین در حال ساخت کد تخفیف جدید است
+    if is_admin(uid):
+        adm_state = get_admin_state(uid)
+        if adm_state.get("state") == "waiting_new_discount":
+            if text in ["❌ انصراف", "انصراف", "/cancel"] or text in MAIN_MENU_EXACT_BUTTONS:
+                clear_admin_state(uid)
+                if text not in MAIN_MENU_EXACT_BUTTONS:
+                    safe_reply_to(message, "❌ ساخت کد تخفیف لغو شد.")
+                    return
+            else:
+                parts = text.split()
+                if len(parts) < 2 or not parts[1].isdigit():
+                    safe_reply_to(message, "⚠️ فرمت نامعتبر! نمونه صحیح: `OFF20 20` یا `YALD30 30 50`")
+                    return
+                code = re.sub(r"[^A-Za-z0-9_\-]", "", parts[0]).upper()[:32]
+                pct = int(parts[1])
+                if not code or pct < 1 or pct > 100:
+                    safe_reply_to(message, "⚠️ کد باید حروف/عدد انگلیسی و درصد بین ۱ تا ۱۰۰ باشد.")
+                    return
+                max_u = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+                hrs = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+                now_ts = int(time.time())
+                exp_ts = now_ts + hrs * 3600 if hrs > 0 else 0
+
+                db = load_db()
+                db.setdefault("discount_codes", {})[code] = {
+                    "code": code,
+                    "percent": pct,
+                    "max_usage": max_u,
+                    "used_count": 0,
+                    "used_by": [],
+                    "expire_at": exp_ts,
+                    "is_active": True,
+                    "created_by": uid,
+                    "created_at": now_ts
+                }
+                save_db(db, immediate_sync=True)
+                clear_admin_state(uid)
+                d_txt, d_kb = _render_admin_discounts_menu(db)
+                safe_reply_to(message, f"✅ کد تخفیف `{code}` (*{pct}٪*) با موفقیت ذخیره شد!")
+                safe_send_message(message.chat.id, d_txt, reply_markup=d_kb)
+                return
+
+    # ۲.۰ اگر کاربر در حال وارد کردن کد تخفیف است
+    u_state = get_user_state(uid)
+    if u_state.get("state") == "entering_discount":
+        if text in ["❌ انصراف", "انصراف", "/cancel"] or text in MAIN_MENU_EXACT_BUTTONS:
+            plan_back = u_state.get("discount_plan")
+            clear_user_state(uid)
+            if text not in MAIN_MENU_EXACT_BUTTONS:
+                if plan_back and plan_back in PLANS_INFO:
+                    p_txt, p_kb = _render_checkout_preview(plan_back, uid)
+                    safe_send_message(message.chat.id, p_txt, reply_markup=p_kb)
+                else:
+                    safe_reply_to(message, "❌ ورود کد تخفیف لغو شد.")
+                return
+        else:
+            plan_code = u_state.get("discount_plan")
+            db = load_db()
+            ok, msg_err, d_obj = validate_discount_code(db, text, uid)
+            if not ok or not d_obj:
+                cancel_kb = types.InlineKeyboardMarkup()
+                if plan_code:
+                    cancel_kb.add(types.InlineKeyboardButton("🔙 انصراف و بازگشت به فاکتور", callback_data=f"buy_{plan_code}"))
+                safe_reply_to(message, f"{msg_err}\n\nکد دیگری بفرستید یا انصراف بزنید:", reply_markup=cancel_kb if plan_code else None)
+                return
+            set_user_state(uid, {
+                "state": "discount_applied",
+                "discount_plan": plan_code,
+                "discount_code": d_obj["code"],
+                "discount_percent": int(d_obj.get("percent") or 0),
+                "time": int(time.time())
+            })
+            if plan_code and plan_code in PLANS_INFO:
+                p_txt, p_kb = _render_checkout_preview(plan_code, uid)
+                safe_reply_to(message, f"✅ کد تخفیف `{d_obj['code']}` (*{d_obj['percent']}٪*) اعمال شد!")
+                safe_send_message(message.chat.id, p_txt, reply_markup=p_kb)
+            else:
+                safe_reply_to(message, f"✅ کد تخفیف `{d_obj['code']}` ثبت شد!")
+            return
 
     # ۲. اگر کاربر در مرحله ارسال فیش است (فقط عکس و رسید مجاز است، متن رد می‌شود)
     u_state = get_user_state(uid)
