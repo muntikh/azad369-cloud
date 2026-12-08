@@ -1928,12 +1928,17 @@ def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool,
             else "⚠️ وضعیت: پرداخت قطعی شد و لایسنس صادر گردید، اما ارسال پیام به خریدار ناموفق بود (کاربر با «حساب کاربری من» یا دکمه استعلام می‌تواند دریافت کند)"
         )
         tx_hash = ipn_data.get("Hash", "—") if ipn_data else "—"
+        disc_admin_line = (
+            f"🎁 کد تخفیف: `{order.get('discount_code')}` ({order.get('discount_percent')}٪)\n"
+            if order.get("discount_code")
+            else ""
+        )
         admin_alert = (
             "⚡ *خرید موفق از درگاه آنلاین ترونادو:*\n\n"
             f"👤 خریدار: `{buyer_id}` (@{escape_md(order.get('username', 'ندارد'))})\n"
             f"📦 پلن: *{escape_md(info['name'])}*\n"
             f"🔑 لایسنس صادرشده:\n`{key}`\n"
-            (f"🎁 کد تخفیف: `{order.get('discount_code')}` ({order.get('discount_percent')}٪)\n" if order.get("discount_code") else "") +
+            f"{disc_admin_line}"
             f"🆔 شناسه سفارش: `{payment_id}`\n"
             f"🔗 شناسه تراکنش/TXID: `{tx_hash}`\n"
             f"{delivery_status_line}"
