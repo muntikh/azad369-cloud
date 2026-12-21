@@ -1728,7 +1728,7 @@ def tronado_create_order(plan_code: str, user_id: int, user_obj=None, override_t
             if not token:
                 print(f"[Tronado] GetOrderToken failed: {res}")
                 return None
-            full_url = data.get("FullPaymentUrl") or f"https://t.me/tronado_robot/customerpayment?startapp={token}"
+            full_url = data.get("FullPaymentUrl") or f"https://t.me/Tronado_Robot?start=s_{token}"
             miniapp_url = f"https://t.me/tronado_robot/customerpayment?startapp={token}"
 
             order_data = {
@@ -3576,13 +3576,21 @@ def handle_callbacks(call):
             f"🆔 شناسه سفارش: `{order['order_id']}`\n\n"
             f"📌 *دستورالعمل پرداخت:*\n"
             f"۱. روی دکمه‌ی *«🚀 ورود به درگاه و پرداخت آنلاین»* زیر کلیک کنید.\n"
-            f"۲. در مینی‌اپ پرداخت ترونادو با هر کارت عضو شتاب پرداخت را انجام دهید.\n"
-            f"۳. به محض تایید پرداخت، لایسنس شما **به‌صورت ۱۰۰٪ خودکار و آنی** در همین صفحه ارسال خواهد شد.\n\n"
+            f"۲. اگر صفحه پرداخت سفید ماند یا باز نشد، از دکمه دوم *«🤖 ورود با ربات پرداخت»* استفاده کنید (یا فیلترشکن را موقتاً خاموش/تغییر دهید).\n"
+            f"۳. با هر کارت عضو شتاب پرداخت را انجام دهید تا لایسنس شما *به‌صورت ۱۰۰٪ خودکار و آنی* در همین صفحه ارسال شود.\n\n"
             f"_(همچنین بلافاصله پس از پرداخت می‌توانید روی دکمه «🔄 استعلام و دریافت آنی لایسنس» بزنید)_"
         )
+        miniapp_url = order.get("miniapp_url") or f"https://t.me/tronado_robot/customerpayment?startapp={order.get('token', '')}"
+        full_url = order.get("full_payment_url") or f"https://t.me/Tronado_Robot?start=s_{order.get('token', '')}"
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
-            types.InlineKeyboardButton("🚀 ورود به درگاه و پرداخت آنلاین (شتاب)", url=order["miniapp_url"]),
+            types.InlineKeyboardButton("🚀 ورود به درگاه و پرداخت آنلاین (شتاب)", url=miniapp_url),
+        )
+        if full_url and full_url != miniapp_url:
+            markup.add(
+                types.InlineKeyboardButton("🤖 ورود با ربات پرداخت (اگر باز نشد)", url=full_url),
+            )
+        markup.add(
             types.InlineKeyboardButton("🔄 استعلام و دریافت آنی لایسنس", callback_data=f"trnd_chk_{order['order_id']}"),
         )
         if CARD_TO_CARD_ENABLED:
