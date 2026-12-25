@@ -639,6 +639,10 @@ def load_db() -> dict:
                     data.setdefault("admin_states", {})
                     data.setdefault("trial_users", {})
                     data.setdefault("discount_codes", {})
+                    dl_links = data.setdefault("app_download_links", {"android": "", "windows": ""})
+                    if isinstance(dl_links, dict):
+                        dl_links.setdefault("android", "")
+                        dl_links.setdefault("windows", "")
                     pa = data.setdefault("plan_availability", {})
                     for p in ("1M", "2M", "3M", "1Y", "AN1M", "AN2M", "AN3M", "AN1Y", "VIP1Y"):
                         pa.setdefault(p, False)
@@ -667,6 +671,7 @@ def load_db() -> dict:
             "admin_states": {},
             "trial_users": {},
             "discount_codes": {},
+            "app_download_links": {"android": "", "windows": ""},
             "plan_availability": {"1M": False, "2M": False, "3M": False, "1Y": True, "AN1M": False, "AN2M": False, "AN3M": False, "AN1Y": True}
         }
         _CACHED_DB = d
@@ -1645,6 +1650,93 @@ def _render_admin_discounts_menu(db: dict) -> tuple[str, types.InlineKeyboardMar
     return "\n".join(lines), markup
 
 # ---------------------------------------------------------------------------
+# App Download Links Subsystem (لینک دانلود نسخه‌های آپدیت‌شده)
+# ---------------------------------------------------------------------------
+def normalize_app_download_url(raw: str) -> str:
+    """Validates and normalizes a Telegram channel/post or HTTPS download URL."""
+    s = str(raw or "").strip()
+    if not s or len(s) > 512 or any(ch.isspace() for ch in s):
+        return ""
+    if s.startswith("@"):
+        handle = s[1:]
+        if re.fullmatch(r"[A-Za-z0-9_]{3,64}", handle):
+            s = f"https://t.me/{handle}"
+        else:
+            return ""
+    elif re.match(r"^(?:t\.me|telegram\.me)/", s, re.IGNORECASE):
+        s = "https://" + s
+    if not re.match(r"^https?://[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?::\d{1,5})?(?:/[^\s<>\x22']*)?$", s):
+        return ""
+    return s
+
+def get_app_download_links(db: dict = None) -> dict:
+    """Returns sanitized dict {'android': url, 'windows': url} from DB."""
+    if db is None:
+        db = load_db()
+    raw = db.get("app_download_links") if isinstance(db, dict) else None
+    if not isinstance(raw, dict):
+        return {"android": "", "windows": ""}
+    return {
+        "android": normalize_app_download_url(raw.get("android", "")),
+        "windows": normalize_app_download_url(raw.get("windows", "")),
+    }
+
+def _build_app_download_markup(plan_code: str, info: dict = None, db: dict = None):
+    """Builds inline download button(s) matching the purchased platform (Android / Windows / VIP1Y)."""
+    links = get_app_download_links(db)
+    win_url = links.get("windows", "")
+    and_url = links.get("android", "")
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    added = 0
+    if plan_code == "VIP1Y":
+        if win_url:
+            markup.add(types.InlineKeyboardButton("💻 دانلود آخرین نسخه ویندوز", url=win_url))
+            added += 1
+        if and_url:
+            markup.add(types.InlineKeyboardButton("📱 دانلود آخرین نسخه اندروید", url=and_url))
+            added += 1
+    else:
+        is_android = ((info or {}).get("platform") == "android") or str(plan_code).startswith("AN")
+        if is_android:
+            if and_url:
+                markup.add(types.InlineKeyboardButton("📱 دانلود آخرین نسخه اندروید", url=and_url))
+                added += 1
+        else:
+            if win_url:
+                markup.add(types.InlineKeyboardButton("💻 دانلود آخرین نسخه ویندوز", url=win_url))
+                added += 1
+    return markup if added > 0 else None
+
+def _render_admin_download_links_menu(db: dict) -> tuple[str, types.InlineKeyboardMarkup]:
+    """Renders Admin Panel menu for managing post-purchase app download links."""
+    links = get_app_download_links(db)
+    and_url = links.get("android", "")
+    win_url = links.get("windows", "")
+    and_line = f"`{and_url}`" if and_url else "تنظیم نشده"
+    win_line = f"`{win_url}`" if win_url else "تنظیم نشده"
+    text = (
+        "📲 *مدیریت لینک دانلود نسخه‌های جدید*\n\n"
+        "این لینک‌ها بلافاصله پس از تایید خرید آنلاین، به صورت دکمه شیشه‌ای زیر کد لایسنس برای مشتری ارسال می‌شوند:\n\n"
+        f"📱 *نسخه اندروید:*\n{and_line}\n\n"
+        f"💻 *نسخه ویندوز:*\n{win_line}\n\n"
+        "برای ثبت یا تغییر هر لینک روی دکمه مربوطه بزنید:"
+    )
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("📱 تنظیم / تغییر لینک اندروید", callback_data="adm_dl_set_android"),
+        types.InlineKeyboardButton("💻 تنظیم / تغییر لینک ویندوز", callback_data="adm_dl_set_windows"),
+    )
+    del_btns = []
+    if and_url:
+        del_btns.append(types.InlineKeyboardButton("🗑 حذف لینک اندروید", callback_data="adm_dl_del_android"))
+    if win_url:
+        del_btns.append(types.InlineKeyboardButton("🗑 حذف لینک ویندوز", callback_data="adm_dl_del_windows"))
+    if del_btns:
+        markup.add(*del_btns)
+    markup.add(types.InlineKeyboardButton("🔙 بازگشت به پنل مدیریت", callback_data="adm_back_panel"))
+    return text, markup
+
+# ---------------------------------------------------------------------------
 # Tronado Telegram Payment Gateway Engine (Triple-Delivery Fail-Safe)
 # ---------------------------------------------------------------------------
 def tronado_convert_toman_to_tron(toman_amount: int) -> float | None:
@@ -1915,9 +2007,12 @@ def fulfill_tronado_order(payment_id: str, ipn_data: dict = None) -> tuple[bool,
     # Deliver license to buyer & alert admins in background thread to prevent gateway timeout
     def _deliver_notifications():
         buyer_msg = _build_tronado_buyer_message(plan_code, key, info, order=order)
+        dl_markup = _build_app_download_markup(plan_code, info)
         sent_res = None
         for attempt in range(3):
-            sent_res = safe_send_message(buyer_id, buyer_msg)
+            sent_res = safe_send_message(buyer_id, buyer_msg, reply_markup=dl_markup)
+            if sent_res is None and dl_markup is not None:
+                sent_res = safe_send_message(buyer_id, buyer_msg)
             if sent_res is not None:
                 break
             time.sleep(2)
@@ -2463,6 +2558,7 @@ def admin_dashboard_keyboard():
     b_direct_msg = types.InlineKeyboardButton("✉️ ارسال مستقیم پیام به کاربر", callback_data="adm_send_direct_msg")
     b_cards = types.InlineKeyboardButton("💳 مدیریت و چرخش کارت‌ها", callback_data="adm_cards")
     b_discounts = types.InlineKeyboardButton("🎟️ مدیریت کدهای تخفیف", callback_data="adm_discounts")
+    b_app_links = types.InlineKeyboardButton("📲 لینک دانلود نسخه‌های جدید", callback_data="adm_app_links")
 
     in_maint, _ = is_maintenance_mode()
     maint_label = "🔴 حالت تعمیر: فعال (ربات بسته است)" if in_maint else "🟢 حالت تعمیر: غیرفعال (ربات باز است)"
@@ -2482,6 +2578,7 @@ def admin_dashboard_keyboard():
     markup.add(b_live, b_bc)
     markup.add(b_direct_msg)
     markup.add(b_discounts, b_cards)
+    markup.add(b_app_links)
     markup.add(b_maint)
     return markup
 
@@ -3550,7 +3647,9 @@ def handle_callbacks(call):
             clear_user_state(uid)
             safe_answer_callback(call.id, "🎉 کد تخفیف ۱۰۰٪ تایید و لایسنس صادر شد!", show_alert=True)
             buyer_msg = _build_tronado_buyer_message(plan_code, key, info, order=db_f["orders"][oid])
-            safe_send_message(call.message.chat.id, buyer_msg)
+            dl_markup = _build_app_download_markup(plan_code, info)
+            if safe_send_message(call.message.chat.id, buyer_msg, reply_markup=dl_markup) is None and dl_markup is not None:
+                safe_send_message(call.message.chat.id, buyer_msg)
             for aid in ADMIN_IDS:
                 safe_send_message(aid, f"🎁 *صدور رایگان با کد تخفیف ۱۰۰٪:*\n👤 `{uid}`\n🔑 کد: `{d_code}`\n📦 {escape_md(info['name'])}\n`{key}`")
             return
@@ -3660,7 +3759,9 @@ def handle_callbacks(call):
             p_code = order.get("plan_code", "1Y")
             p_info = PLANS_INFO.get(p_code, {"name": p_code, "days": 365})
             buyer_msg = _build_tronado_buyer_message(p_code, order.get("key", ""), p_info, order=order)
-            safe_send_message(call.message.chat.id, buyer_msg)
+            dl_markup = _build_app_download_markup(p_code, p_info)
+            if safe_send_message(call.message.chat.id, buyer_msg, reply_markup=dl_markup) is None and dl_markup is not None:
+                safe_send_message(call.message.chat.id, buyer_msg)
             try:
                 bot.edit_message_text(
                     "✅ *پرداخت آنلاین شما تایید شده و لایسنس مجدداً ارسال گردید.*",
@@ -4486,6 +4587,48 @@ def handle_callbacks(call):
                 safe_send_message(call.message.chat.id, d_txt, reply_markup=d_kb)
             bot.answer_callback_query(call.id, f"کد {code} حذف شد.")
             return
+        elif action == "app_links":
+            if get_admin_state(uid).get("state") == "waiting_app_download_link":
+                clear_admin_state(uid)
+            db = load_db()
+            dl_txt, dl_kb = _render_admin_download_links_menu(db)
+            try:
+                bot.edit_message_text(dl_txt, call.message.chat.id, call.message.message_id, reply_markup=dl_kb, parse_mode="Markdown", disable_web_page_preview=True)
+            except Exception:
+                safe_send_message(call.message.chat.id, dl_txt, reply_markup=dl_kb)
+            bot.answer_callback_query(call.id)
+            return
+        elif action in ("dl_set_android", "dl_set_windows"):
+            plat = "android" if action == "dl_set_android" else "windows"
+            plat_fa = "اندروید 📱" if plat == "android" else "ویندوز 💻"
+            set_admin_state({"state": "waiting_app_download_link", "platform": plat, "time": int(time.time())}, admin_id=uid)
+            cancel_kb = types.InlineKeyboardMarkup()
+            cancel_kb.add(types.InlineKeyboardButton("❌ انصراف", callback_data="adm_app_links"))
+            safe_send_message(
+                call.message.chat.id,
+                f"📲 *تنظیم لینک دانلود نسخه {plat_fa}*\n\n"
+                "لطفاً لینک پست کانال یا لینک دانلود مستقیم را ارسال کنید:\n\n"
+                "📌 *مثال:*\n"
+                "`https://t.me/muntivpn/1234`",
+                reply_markup=cancel_kb
+            )
+            bot.answer_callback_query(call.id)
+            return
+        elif action in ("dl_del_android", "dl_del_windows"):
+            plat = "android" if action == "dl_del_android" else "windows"
+            plat_fa = "اندروید" if plat == "android" else "ویندوز"
+            db = load_db()
+            dl_links = db.setdefault("app_download_links", {"android": "", "windows": ""})
+            if isinstance(dl_links, dict):
+                dl_links[plat] = ""
+            save_db(db, immediate_sync=True)
+            dl_txt, dl_kb = _render_admin_download_links_menu(db)
+            try:
+                bot.edit_message_text(dl_txt, call.message.chat.id, call.message.message_id, reply_markup=dl_kb, parse_mode="Markdown", disable_web_page_preview=True)
+            except Exception:
+                safe_send_message(call.message.chat.id, dl_txt, reply_markup=dl_kb)
+            bot.answer_callback_query(call.id, f"لینک نسخه {plat_fa} حذف شد ✓")
+            return
         elif action == "back_panel":
             stats = get_inventory_stats()
             db = load_db()
@@ -5052,6 +5195,41 @@ def handle_general_text(message):
                 d_txt, d_kb = _render_admin_discounts_menu(db)
                 safe_reply_to(message, f"✅ کد تخفیف `{code}` (*{pct}٪*) با موفقیت ذخیره شد!")
                 safe_send_message(message.chat.id, d_txt, reply_markup=d_kb)
+                return
+        elif adm_state.get("state") == "waiting_app_download_link":
+            if text in ["❌ انصراف", "انصراف", "/cancel"] or text in MAIN_MENU_EXACT_BUTTONS:
+                clear_admin_state(uid)
+                if text not in MAIN_MENU_EXACT_BUTTONS:
+                    safe_reply_to(message, "❌ تغییر لینک دانلود لغو شد.")
+                    return
+            else:
+                plat = adm_state.get("platform")
+                if plat not in ("android", "windows"):
+                    clear_admin_state(uid)
+                    return
+                clean_url = normalize_app_download_url(text)
+                if not clean_url:
+                    cancel_kb = types.InlineKeyboardMarkup()
+                    cancel_kb.add(types.InlineKeyboardButton("❌ انصراف", callback_data="adm_app_links"))
+                    safe_reply_to(
+                        message,
+                        "⚠️ لینک واردشده معتبر نیست!\n"
+                        "لطفاً یک لینک معتبر تلگرام یا اینترنتی بفرستید (مثال: `https://t.me/muntivpn/1234`):",
+                        reply_markup=cancel_kb
+                    )
+                    return
+                db = load_db()
+                dl_links = db.setdefault("app_download_links", {"android": "", "windows": ""})
+                if not isinstance(dl_links, dict):
+                    dl_links = {"android": "", "windows": ""}
+                    db["app_download_links"] = dl_links
+                dl_links[plat] = clean_url
+                save_db(db, immediate_sync=True)
+                clear_admin_state(uid)
+                plat_fa = "اندروید 📱" if plat == "android" else "ویندوز 💻"
+                dl_txt, dl_kb = _render_admin_download_links_menu(db)
+                safe_reply_to(message, f"✅ لینک دانلود نسخه *{plat_fa}* با موفقیت ثبت و فعال شد!")
+                safe_send_message(message.chat.id, dl_txt, reply_markup=dl_kb)
                 return
 
     # ۲.۰ اگر کاربر در حال وارد کردن کد تخفیف است
